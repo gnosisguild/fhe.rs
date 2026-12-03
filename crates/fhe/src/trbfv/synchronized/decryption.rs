@@ -15,7 +15,7 @@
 //! proof of correct partial decryption or a distributed key-setup protocol.
 
 use super::arithmetic::{lagrange_weight, validate_decryptors};
-use super::prf::{self, ContextDigest, PartyPrfKeys, context_digest};
+use super::prf::{self, ContextDigest, PartyPrfKeys, SynchronizedPrf, context_digest};
 use super::smudging::SmudgingNoise;
 use crate::bfv::{BfvParameters, Ciphertext, Plaintext};
 use crate::trbfv::buffers::SecretMatrix;
@@ -42,6 +42,7 @@ pub struct SynchronizedDecryptor {
     n: usize,
     threshold: usize,
     params: Arc<BfvParameters>,
+    prf: SynchronizedPrf,
 }
 
 impl SynchronizedDecryptor {
@@ -62,7 +63,16 @@ impl SynchronizedDecryptor {
             n,
             threshold,
             params,
+            prf: SynchronizedPrf::Legacy,
         })
+    }
+
+    /// Select the mask transcript for both partial decryption and reconstruction.
+    /// All owners must use the suite bound to the same authenticated request.
+    #[must_use]
+    pub fn with_prf(mut self, prf: SynchronizedPrf) -> Self {
+        self.prf = prf;
+        self
     }
 
     /// Total committee size, including parties outside the designated set.
@@ -161,12 +171,12 @@ impl SynchronizedDecryptor {
         // The polynomial setter drops the old allocation without wiping it.
         product.zeroize();
         product.set_coefficients(std::mem::take(&mut weighted.0));
-        let mask = Zeroizing::new(prf_keys.mask(decryptors, ciphertext)?);
+        let (mask, digest) = prf_keys.mask_with_digest(decryptors, ciphertext, self.prf)?;
+        let mask = Zeroizing::new(mask);
         let noise = noise.into_poly();
         *product.as_mut() += noise.as_ref();
         *product.as_mut() += mask.as_ref();
         let decryptors = prf::canonical_decryptors(decryptors);
-        let digest = prf::context_digest(&decryptors, ciphertext)?;
         Ok(DecryptionShare {
             poly: std::mem::replace(product.as_mut(), Poly::<PowerBasis>::zero(ctx)),
             party_id,
@@ -196,7 +206,7 @@ impl SynchronizedDecryptor {
             .first()
             .ok_or_else(|| Error::share_count_mismatch(0, self.threshold + 1))?;
         validate_decryptors(&first.decryptors, self.n, self.threshold)?;
-        let expected_digest = prf::context_digest(&first.decryptors, ciphertext)?;
+        let expected_digest = prf::context_digest(&first.decryptors, ciphertext, self.prf)?;
         let ctx = self.params.context_at_level(0)?;
         let mut seen = BTreeSet::new();
         for share in shares {
@@ -325,8 +335,26 @@ impl DecryptionShare {
     pub fn from_parts(
         poly: Poly<PowerBasis>,
         party_id: usize,
+        decryptors: Vec<usize>,
+        ciphertext: &Ciphertext,
+    ) -> Result<Self, Error> {
+        Self::from_parts_with_prf(
+            poly,
+            party_id,
+            decryptors,
+            ciphertext,
+            SynchronizedPrf::Legacy,
+        )
+    }
+
+    /// Rehydrate under the suite authenticated by the application. Neither the raw
+    /// polynomial nor the recomputed digest establishes which suite its sender used.
+    pub fn from_parts_with_prf(
+        poly: Poly<PowerBasis>,
+        party_id: usize,
         mut decryptors: Vec<usize>,
         ciphertext: &Ciphertext,
+        prf: SynchronizedPrf,
     ) -> Result<Self, Error> {
         if party_id == 0 || decryptors.contains(&0) {
             return Err(Error::malformed_shares(
@@ -346,7 +374,7 @@ impl DecryptionShare {
                 "share party must belong to the decryptor set".to_string(),
             ));
         }
-        let digest = context_digest(&decryptors, ciphertext)?;
+        let digest = context_digest(&decryptors, ciphertext, prf)?;
         let mut canonical = Poly::<PowerBasis>::zero(poly.ctx());
         canonical.set_coefficients(poly.coefficients().to_owned());
         Ok(Self {

@@ -1,8 +1,10 @@
 //! Pairwise PRF keys and cancelling Poseidon2/SAFE committee masks.
 //!
 //! `r_i = sum_{j in S, j != i} (F_{k_i_j}(H(S, ct)) - F_{k_j_i}(H(S, ct)))`.
-//! The context digest absorbs each ciphertext polynomial in power-basis form,
-//! low degree first. A fixed regression vector pins this encoding.
+//! The default transcript absorbs the power-basis coefficients. The opt-in x3
+//! transcript absorbs an Interfold ciphertext commitment and groups outputs per CRT limb.
+
+mod x3;
 
 use crate::Error;
 use crate::bfv::Ciphertext;
@@ -22,6 +24,16 @@ const DIGEST_LEN: usize = 2;
 pub(super) type ContextDigest = [Field; DIGEST_LEN];
 const CTX_DOMAIN_SEPARATOR_LABEL: &[u8] = b"fhe.rs/trbfv/prf/poseidon2/ctx";
 const EVAL_DOMAIN_SEPARATOR_LABEL: &[u8] = b"fhe.rs/trbfv/prf/poseidon2/eval";
+
+/// Mask transcript agreed by every participant and bound by the application's request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SynchronizedPrf {
+    /// Original coefficient transcript, one squeezed field per coefficient.
+    #[default]
+    Legacy,
+    /// Interfold's `ctx-cmt` / `eval-x3`: up to three base-q digits per squeezed field.
+    CommitmentX3,
+}
 
 /// A uniformly sampled 256-bit key, mapped into the BN254 scalar field internally.
 #[derive(Clone, ZeroizeFields, ZeroizeOnDrop)]
@@ -82,6 +94,25 @@ impl PartyPrfKeys {
         decryptors: &[usize],
         ciphertext: &Ciphertext,
     ) -> Result<Poly<PowerBasis>, Error> {
+        self.mask_with_prf(decryptors, ciphertext, SynchronizedPrf::Legacy)
+    }
+
+    /// Evaluate this owner's mask under the request's explicitly selected transcript.
+    pub fn mask_with_prf(
+        &self,
+        decryptors: &[usize],
+        ciphertext: &Ciphertext,
+        prf: SynchronizedPrf,
+    ) -> Result<Poly<PowerBasis>, Error> {
+        Ok(self.mask_with_digest(decryptors, ciphertext, prf)?.0)
+    }
+
+    pub(super) fn mask_with_digest(
+        &self,
+        decryptors: &[usize],
+        ciphertext: &Ciphertext,
+        prf: SynchronizedPrf,
+    ) -> Result<(Poly<PowerBasis>, ContextDigest), Error> {
         validate_ciphertext(ciphertext)?;
         let decryptors = canonical_decryptors(decryptors);
         for &party_id in &decryptors {
@@ -89,7 +120,7 @@ impl PartyPrfKeys {
                 return Err(Error::invalid_party_id(party_id, self.committee_size));
             }
         }
-        let digest = Zeroizing::new(hash_context(&decryptors, ciphertext)?);
+        let digest = Zeroizing::new(hash_context(&decryptors, ciphertext, prf)?);
         let ctx = ciphertext.params.context_at_level(ciphertext.level)?;
         let mut acc = Zeroizing::new(Poly::<PowerBasis>::zero(ctx));
         acc.disallow_variable_time_computations();
@@ -106,14 +137,14 @@ impl PartyPrfKeys {
                 .keys_j_i
                 .get(peer - 1)
                 .ok_or_else(|| Error::invalid_party_id(peer, self.committee_size))?;
-            let positive = Zeroizing::new(evaluate(positive_key, &digest, ciphertext)?);
-            let negative = Zeroizing::new(evaluate(negative_key, &digest, ciphertext)?);
+            let positive = Zeroizing::new(evaluate(positive_key, &digest, ciphertext, prf)?);
+            let negative = Zeroizing::new(evaluate(negative_key, &digest, ciphertext, prf)?);
             *acc.as_mut() += positive.as_ref();
             *acc.as_mut() -= negative.as_ref();
         }
-        Ok(std::mem::replace(
-            acc.as_mut(),
-            Poly::<PowerBasis>::zero(ctx),
+        Ok((
+            std::mem::replace(acc.as_mut(), Poly::<PowerBasis>::zero(ctx)),
+            *digest,
         ))
     }
 
@@ -283,9 +314,10 @@ fn field_from_usize(value: usize) -> Result<Field, Error> {
 pub(super) fn context_digest(
     decryptors: &[usize],
     ciphertext: &Ciphertext,
+    prf: SynchronizedPrf,
 ) -> Result<ContextDigest, Error> {
     validate_ciphertext(ciphertext)?;
-    hash_context(&canonical_decryptors(decryptors), ciphertext)
+    hash_context(decryptors, ciphertext, prf)
 }
 
 fn sponge_absorb_squeeze(
@@ -309,9 +341,38 @@ fn sponge_absorb_squeeze(
     Ok(squeezed)
 }
 
-fn hash_context(decryptors: &[usize], ciphertext: &Ciphertext) -> Result<ContextDigest, Error> {
-    let input = Zeroizing::new(context_absorb_input(decryptors, ciphertext)?);
-    let squeezed = sponge_absorb_squeeze(CTX_DOMAIN_SEPARATOR_LABEL, input, DIGEST_LEN)?;
+// Callers have validated the ciphertext and canonicalized the set.
+fn hash_context(
+    decryptors: &[usize],
+    ciphertext: &Ciphertext,
+    prf: SynchronizedPrf,
+) -> Result<ContextDigest, Error> {
+    let mut input = Zeroizing::new(Vec::new());
+    input.push(field_from_usize(decryptors.len())?);
+    for &party_id in decryptors {
+        input.push(field_from_usize(party_id)?);
+    }
+    input.push(field_from_usize(ciphertext.level)?);
+    input.push(field_from_usize(ciphertext.c.len())?);
+    let label = match prf {
+        SynchronizedPrf::Legacy => {
+            for poly in &ciphertext.c {
+                let power = poly.clone().into_power_basis();
+                let coefficients = power.coefficients();
+                input.push(field_from_usize(coefficients.nrows())?);
+                input.push(field_from_usize(coefficients.ncols())?);
+                input.extend(coefficients.iter().copied().map(Field::from));
+            }
+            CTX_DOMAIN_SEPARATOR_LABEL
+        }
+        SynchronizedPrf::CommitmentX3 => {
+            input.push(field_from_usize(ciphertext.params.moduli().len())?);
+            input.push(field_from_usize(ciphertext.params.degree())?);
+            input.push(x3::ciphertext_commitment(ciphertext)?);
+            b"fhe.rs/trbfv/prf/poseidon2/ctx-cmt"
+        }
+    };
+    let squeezed = sponge_absorb_squeeze(label, input, DIGEST_LEN)?;
     let mut digest = [Field::zero(); DIGEST_LEN];
     for (index, slot) in digest.iter_mut().enumerate() {
         *slot = *squeezed.get(index).ok_or_else(|| {
@@ -325,71 +386,54 @@ fn evaluate(
     key: &PrfKey,
     digest: &ContextDigest,
     ciphertext: &Ciphertext,
+    prf: SynchronizedPrf,
 ) -> Result<Poly<PowerBasis>, Error> {
     let ctx = ciphertext.params.context_at_level(ciphertext.level)?;
     let moduli = ctx.moduli_operators();
     let degree = ciphertext.params.degree();
-    let coefficient_count = moduli
+    let (label, groups): (&[u8], usize) = match prf {
+        SynchronizedPrf::Legacy => (EVAL_DOMAIN_SEPARATOR_LABEL, degree),
+        SynchronizedPrf::CommitmentX3 => {
+            (b"fhe.rs/trbfv/prf/poseidon2/eval-x3", degree.div_ceil(3))
+        }
+    };
+    let squeeze_count = moduli
         .len()
-        .checked_mul(degree)
+        .checked_mul(groups)
         .ok_or_else(|| Error::malformed_shares(0, "PRF output dimensions overflow".to_string()))?;
     let mut input = Zeroizing::new(Vec::with_capacity(1 + DIGEST_LEN));
     input.push(Field::from_le_bytes_mod_order(&key.0));
     input.extend_from_slice(digest);
-    let squeezed = sponge_absorb_squeeze(EVAL_DOMAIN_SEPARATOR_LABEL, input, coefficient_count)?;
+    let squeezed = sponge_absorb_squeeze(label, input, squeeze_count)?;
 
     let mut coefficients =
         crate::trbfv::buffers::SecretMatrix(ndarray::Array2::zeros((moduli.len(), degree)));
-    for (row_index, modulus) in moduli.iter().enumerate() {
-        for column_index in 0..degree {
-            let field_index = row_index
-                .checked_mul(degree)
-                .and_then(|offset| offset.checked_add(column_index))
-                .ok_or_else(|| {
-                    Error::malformed_shares(0, "PRF output index overflow".to_string())
-                })?;
-            let field = squeezed.get(field_index).ok_or_else(|| {
-                Error::malformed_shares(0, "PRF output index out of range".to_string())
-            })?;
-            let coefficient = coefficients
-                .0
-                .get_mut((row_index, column_index))
-                .ok_or_else(|| {
-                    Error::malformed_shares(0, "PRF output index out of range".to_string())
-                })?;
-            *coefficient = field_to_residue(field, modulus);
+    for ((mut row, modulus), fields) in coefficients
+        .0
+        .outer_iter_mut()
+        .zip(moduli.iter())
+        .zip(squeezed.chunks_exact(groups))
+    {
+        match prf {
+            SynchronizedPrf::Legacy => {
+                for (coefficient, field) in row.iter_mut().zip(fields) {
+                    *coefficient = field_to_residue(field, modulus);
+                }
+            }
+            SynchronizedPrf::CommitmentX3 => {
+                let row = row
+                    .as_slice_mut()
+                    .ok_or(fhe_math::Error::NonContiguousCoefficients)?;
+                for (digits, field) in row.chunks_mut(3).zip(fields) {
+                    x3::write_digits(field, modulus, digits);
+                }
+            }
         }
     }
     let mut poly = Poly::<PowerBasis>::zero(ctx);
     poly.set_coefficients(std::mem::take(&mut coefficients.0));
     poly.disallow_variable_time_computations();
     Ok(poly)
-}
-
-fn context_absorb_input(
-    decryptors: &[usize],
-    ciphertext: &Ciphertext,
-) -> Result<Vec<Field>, Error> {
-    let mut input = Vec::new();
-    input.push(field_from_usize(decryptors.len())?);
-    for &party_id in decryptors {
-        input.push(field_from_usize(party_id)?);
-    }
-    input.push(field_from_usize(ciphertext.level)?);
-    input.push(field_from_usize(ciphertext.c.len())?);
-    for poly in &ciphertext.c {
-        // Ciphertext storage is NTT. The circuit hashes power-basis residues.
-        let power = poly.clone().into_power_basis();
-        let coefficients = power.coefficients();
-        input.push(field_from_usize(coefficients.nrows())?);
-        input.push(field_from_usize(coefficients.ncols())?);
-        for row in coefficients.rows() {
-            for &value in row {
-                input.push(Field::from(value));
-            }
-        }
-    }
-    Ok(input)
 }
 
 fn field_to_residue(field: &Field, modulus: &Modulus) -> u64 {
