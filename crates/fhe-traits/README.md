@@ -8,7 +8,7 @@ This crate provides common abstractions for parameters, plaintext and ciphertext
 
 ```toml
 [dependencies]
-fhe-traits = "0.7.0"
+fhe-traits = "0.8.0"
 ```
 
 ## Testing
