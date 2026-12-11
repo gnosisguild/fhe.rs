@@ -719,19 +719,31 @@ impl Modulus {
     /// The output is in the interval [0, 2 * p).
     #[must_use]
     pub const fn lazy_reduce_u128(&self, a: u128) -> u64 {
+        self.lazy_div_rem_u128(a).1
+    }
+
+    /// Canonical unsigned quotient and remainder using the precomputed Barrett reciprocal.
+    #[must_use]
+    pub const fn div_rem_u128(&self, a: u128) -> (u128, u64) {
+        let (q, r) = self.lazy_div_rem_u128(a);
+        (q + (r >= self.p) as u128, Self::reduce1(r, self.p))
+    }
+
+    const fn lazy_div_rem_u128(&self, a: u128) -> (u128, u64) {
         let a_lo = a as u64;
         let a_hi = (a >> 64) as u64;
         let p_lo_lo = ((a_lo as u128) * (self.barrett_lo as u128)) >> 64;
-        let p_hi_lo = (a_hi as u128) * (self.barrett_lo as u128);
-        let p_lo_hi = (a_lo as u128) * (self.barrett_hi as u128);
+        // Carry the cross-products separately; their sum need not fit in u128.
+        let p_hi_lo = (a_hi as u128) * (self.barrett_lo as u128) + p_lo_lo;
+        let p_lo_hi = (a_lo as u128) * (self.barrett_hi as u128) + (p_hi_lo as u64 as u128);
 
-        let q = ((p_lo_hi + p_hi_lo + p_lo_lo) >> 64) + (a_hi as u128) * (self.barrett_hi as u128);
+        let q = (p_hi_lo >> 64) + (p_lo_hi >> 64) + (a_hi as u128) * (self.barrett_hi as u128);
         let r = (a - q * (self.p as u128)) as u64;
 
         debug_assert!((r as u128) < 2 * (self.p as u128));
         debug_assert!(r % self.p == (a % (self.p as u128)) as u64);
 
-        r
+        (q, r)
     }
 
     /// Lazy modular reduction of a in constant time.
@@ -978,6 +990,9 @@ mod tests {
 
         #[test]
         fn reduce_u128(p in valid_moduli(), mut a: u128) {
+            for value in [a, u128::MAX, 0, *p as u128 - 1, *p as u128] {
+                prop_assert_eq!(p.div_rem_u128(value), (value / *p as u128, (value % *p as u128) as u64));
+            }
             prop_assert_eq!(p.reduce_u128(a) as u128, a % (*p as u128));
             unsafe { prop_assert_eq!(p.reduce_u128_vt(a) as u128, a % (*p as u128)) }
             if p.supports_opt {

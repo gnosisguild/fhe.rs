@@ -6,5 +6,5 @@ mod prf;
 mod smudging;
 
 pub use decryption::{DecryptionShare, SynchronizedDecryptor};
-pub use prf::{PRF_KEY_LEN, PartyPrfKeyTransport, PartyPrfKeys, PrfKey};
+pub use prf::{PRF_KEY_LEN, PartyPrfKeyTransport, PartyPrfKeys, PrfKey, SynchronizedPrf};
 pub use smudging::{SmudgingNoise, SmudgingNoiseGenerator};

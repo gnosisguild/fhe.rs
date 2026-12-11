@@ -42,5 +42,5 @@ pub use ss::{
 #[cfg(feature = "synchronized-decryption")]
 pub use synchronized::{
     DecryptionShare, PRF_KEY_LEN, PartyPrfKeyTransport, PartyPrfKeys, PrfKey, SmudgingNoise,
-    SmudgingNoiseGenerator, SynchronizedDecryptor,
+    SmudgingNoiseGenerator, SynchronizedDecryptor, SynchronizedPrf,
 };

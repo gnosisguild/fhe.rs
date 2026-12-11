@@ -236,13 +236,27 @@ missing parties, and malformed polynomials. Noise must match the full BFV
 parameter set and committee size. Protocol-specific errors are available as
 `Error::SynchronizedDecryption(SynchronizedDecryptionError::...)`.
 
-The context digest absorbs power-basis ciphertext residues, low degree first.
+The default context digest absorbs power-basis ciphertext residues, low degree first.
 A fixed regression test pins this encoding. The digest binds
 the set and ciphertext coefficients, not the application session, key epoch or
 parameter negotiation. Applications authenticate these separately, establish
 matching pairwise keys, prevent replay, and supply any proofs of correct
 decryption. `from_parts` recomputes the digest from caller-supplied context; it
 does not authenticate or prove the received polynomial.
+
+`decryptor.with_prf(SynchronizedPrf::CommitmentX3)` opts into Interfold's `ctx-cmt` /
+`eval-x3` transcript for both generation and reconstruction. `PartyPrfKeys::mask_with_prf`
+evaluates one owner's mask. The context replaces the raw coefficients with the dimensions
+and a commitment to both centered, high-degree-first components. Each CRT limb consumes
+`ceil(degree / 3)` fields; the low base-q digits are written in ascending coefficient order.
+The default constructors, `mask`, and `from_parts` retain the original transcript.
+Bind the suite to the key epoch and request, including when restoring raw shares with
+`DecryptionShare::from_parts_with_prf`. A raw polynomial cannot identify its suite.
+
+Three digits from a uniform BN254 scalar are not exactly uniform in `Z_q³`: with scalar
+modulus `p`, `m = q³` and `r = p mod m`, the group's statistical distance is
+`r(m-r)/(p*m)`. A one- or two-digit tail uses `m = q` or `q²`. Evaluate this bias for the
+chosen parameters and number of outputs; matching reference vectors is not a security estimate.
 
 ### Example and tests
 

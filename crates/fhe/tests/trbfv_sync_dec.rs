@@ -21,7 +21,7 @@ mod insecure {
     use fhe::trbfv::{
         DecryptionShare, Lambda, PartyPrfKeyTransport, PartyPrfKeys, ShareManager,
         SmudgingBoundCalculatorConfig, SmudgingNoiseGenerator, SynchronizedDecryptionError,
-        SynchronizedDecryptor,
+        SynchronizedDecryptor, SynchronizedPrf,
     };
     use fhe::{Error, ThresholdError};
     use fhe_math::rq::{Ntt, Poly, PowerBasis};
@@ -393,6 +393,100 @@ mod insecure {
                     .is_err()
             );
             assert!(f.decryptor.decrypt_from_shares(&[], &unsupported).is_err());
+        }
+    }
+
+    #[test]
+    fn x3_transport_and_reconstruction_require_the_agreed_suite() {
+        let mut f = Fixture::new(3);
+        let ct = f.encrypt(5);
+        let ids = [3, 1];
+        let legacy = f.partials(&ct, &ids);
+        f.decryptor = f.decryptor.with_prf(SynchronizedPrf::CommitmentX3);
+        let x3 = f.partials(&ct, &ids);
+        let mixed = [x3[0].clone(), legacy[1].clone()];
+        let old = SynchronizedDecryptor::new(3, 1, f.params.clone()).unwrap();
+        for decryptor in [&old, &f.decryptor] {
+            assert!(matches!(
+                decryptor.decrypt_from_shares(&mixed, &ct),
+                Err(Error::SynchronizedDecryption(
+                    SynchronizedDecryptionError::InconsistentDecryptionShares
+                ))
+            ));
+        }
+        assert!(old.decrypt_from_shares(&x3, &ct).is_err());
+        assert!(f.decryptor.decrypt_from_shares(&legacy, &ct).is_err());
+        let restored: Vec<_> = x3
+            .into_iter()
+            .map(|share| {
+                let (poly, id, coords) = share.into_parts();
+                DecryptionShare::from_parts_with_prf(
+                    poly,
+                    id,
+                    coords,
+                    &ct,
+                    SynchronizedPrf::CommitmentX3,
+                )
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            f.decryptor.decrypt_from_shares(&restored, &ct).unwrap(),
+            f.sk.try_decrypt(&ct).unwrap()
+        );
+    }
+
+    #[test]
+    fn x3_matches_historical_masks_for_both_crt_tails() {
+        // 9c17c24f's directed_zero_ciphertext_masks_cover_both_tails, in native ascending order.
+        let key = |value: u8| {
+            let mut key = [0; 32];
+            key[0] = value;
+            key
+        };
+        let keys = PartyPrfKeys::from_transport(
+            PartyPrfKeyTransport::new(
+                1,
+                5,
+                (1..=5).map(|j| key(10 + j)).collect(),
+                (1..=5).map(|j| key(10 * j + 1)).collect(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for expected in [
+            [
+                vec![9856, 47608, 9857, 51908, 56383, 17326, 28446, 7412],
+                vec![
+                    44838048, 62327969, 28164971, 83697486, 84831172, 19792890, 10188786, 59089007,
+                ],
+            ],
+            [
+                vec![
+                    16409, 9272, 56811, 19081, 2980, 23457, 14453, 10869, 7705, 29682, 57523,
+                    39729, 17990, 57133, 6878, 48718,
+                ],
+                vec![
+                    13397114, 124128057, 68133202, 30204511, 110588325, 126981637, 45489300,
+                    90572515, 47568370, 60656832, 69758970, 23150975, 119191885, 14115167,
+                    10993617, 115302108,
+                ],
+            ],
+        ] {
+            let params = BfvParametersBuilder::new()
+                .set_degree(expected[0].len())
+                .set_plaintext_modulus(2)
+                .set_moduli(&[65537, 134217089])
+                .build_arc()
+                .unwrap();
+            let zero = Poly::<Ntt>::zero(params.context_at_level(0).unwrap());
+            let ct = Ciphertext::new(vec![zero.clone(), zero], &params).unwrap();
+            let mask = keys
+                .mask_with_prf(&[1, 3, 5], &ct, SynchronizedPrf::CommitmentX3)
+                .unwrap();
+            for (row, want) in mask.coefficients().outer_iter().zip(expected) {
+                assert_eq!(row.as_slice().unwrap(), want);
+            }
         }
     }
 
