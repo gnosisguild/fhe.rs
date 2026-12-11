@@ -18,7 +18,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fhe = "0.7.0"
+fhe = "0.8.0"
 ```
 
 ## Cargo features
